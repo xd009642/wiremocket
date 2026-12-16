@@ -305,13 +305,15 @@ async fn handle_socket(
             }
         }
     }
-    debug!(
-        "Checking actual mask {:b} vs expected {:b}",
-        mask,
-        active_mocks[0].expected_mask()
-    );
-    if mask == active_mocks[0].expected_mask() && no_mismatch {
-        active_mocks[0].register_hit();
+    if let [active] = active_mocks.as_slice() {
+        debug!(
+            "Checking actual mask {:b} vs expected {:b}",
+            mask,
+            active.expected_mask()
+        );
+        if mask == active.expected_mask() && no_mismatch {
+            active.register_hit();
+        }
     }
     if let Some(sender_task) = sender_task {
         sender_task.abort();

@@ -7,6 +7,7 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::Message;
 use wiremocket::prelude::*;
 
+/// An unmatched connection can finish without panicking in the server task.
 #[tokio::test]
 #[traced_test]
 async fn can_connect() {
@@ -14,7 +15,13 @@ async fn can_connect() {
 
     println!("connecting to: {}", server.uri());
 
-    let (stream, _response) = connect_async(server.uri()).await.unwrap();
+    let (stream, _response) = connect_async(server.uri())
+        .await
+        .expect("connect without mocks");
+    drop(stream);
+
+    server.verify().await;
+    assert!(!logs_contain("Task panicked"));
 }
 
 #[tokio::test]
