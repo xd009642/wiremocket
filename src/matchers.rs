@@ -44,6 +44,7 @@ impl Match for PathExactMatcher {
 }
 
 /// Match **exactly** the header of a request.
+/// Values are compared in order, first as whole fields and then as comma-separated lists.
 ///
 /// ### Example
 ///
@@ -87,6 +88,9 @@ impl Match for HeaderExactMatcher {
         _query: &HashMap<String, String>,
     ) -> Option<bool> {
         let values = headers.get_all(&self.0);
+        if values.iter().eq(&self.1) {
+            return Some(true);
+        }
         let parts = values
             .iter()
             .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
@@ -270,6 +274,26 @@ pub mod json {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A comma can be part of a field value or separate ordered list entries.
+    #[test]
+    fn exact_header_with_commas() {
+        let mut request = HeaderMap::new();
+        let date = "Wed, 21 Oct 2015 07:28:00 GMT";
+        request.insert("if-modified-since", HeaderValue::from_static(date));
+        request.insert(
+            "accept",
+            HeaderValue::from_static("text/html, application/json"),
+        );
+        let query = HashMap::new();
+
+        let literal = headers("if-modified-since", vec![date]);
+        let list = headers("accept", vec!["text/html", "application/json"]);
+        let reversed = headers("accept", vec!["application/json", "text/html"]);
+        assert_eq!(literal.request_match("", &request, &query), Some(true));
+        assert_eq!(list.request_match("", &request, &query), Some(true));
+        assert_eq!(reversed.request_match("", &request, &query), Some(false));
+    }
 
     /// Opaque header bytes participate in exact matches and cannot count as absent.
     #[test]
