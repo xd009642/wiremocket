@@ -210,98 +210,30 @@ async fn handle_socket(
                     no_mismatch = false;
                 }
             } else {
-                let mut matched_mock: Option<ActiveMockCandidate> = None;
-                let mut priorities = vec![];
-                let mut masks = vec![];
-                for (index, mock) in active_mocks.iter().enumerate() {
-                    let (mock_status, mask_hits) = mock.check_message(&mut state);
-                    if mock_status != MatchStatus::Mismatch {
-                        priorities.push(mock.priority);
-                    } else {
-                        // TODO this will break if the user actually uses priority 255..
-                        priorities.push(u8::MAX);
-                    }
-                    debug!("{}: {:?}", index, mock_status);
-                    masks.push(mask_hits);
-                    if matches!(mock_status, MatchStatus::Full | MatchStatus::Partial) {
-                        if let Some(best_match) = &mut matched_mock {
-                            if mock_status > best_match.mock_status
-                                || (mock_status == best_match.mock_status
-                                    && mock.priority < best_match.priority)
-                            {
-                                best_match.index = index;
-                                best_match.mock_status = mock_status;
-                                best_match.priority = mock.priority;
-                                best_match.mask = mask_hits;
-                            }
-                        } else {
-                            matched_mock = Some(ActiveMockCandidate {
-                                index,
-                                mock_status,
-                                priority: mock.priority,
-                                mask: mask_hits,
-                            });
-                        }
-                    }
-                }
-                debug!("Matched: {:?}", matched_mock);
-                match matched_mock {
-                    Some(active) => {
-                        let active_mock = active_mocks.remove(active.index);
-                        active_mocks = vec![active_mock];
-                        mask |= active.mask;
-                        let stream = active_mocks[0]
-                            .responder
-                            .handle(receiver_holder.take().unwrap());
-                        let sender = sender_holder.take().unwrap();
-                        let handle = tokio::task::spawn(async move {
-                            stream
-                                .map(|x| Ok(unconvert_message(x)))
-                                .forward(sender)
-                                .await
-                        });
-                        debug!("Spawned responder task");
-                        assert!(
-                            sender_task.is_none(),
-                            "sender task should not be overwritten"
-                        );
-                        sender_task = Some(handle);
-                    }
-                    None => {
-                        let top_priority = priorities
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|(_index, priority)| **priority)
-                            .map(|(index, _)| index);
-                        match top_priority {
-                            Some(active) => {
-                                let active_mock = active_mocks.remove(active);
-                                active_mocks = vec![active_mock];
-                                mask |= masks[active];
+                let best = active_mocks
+                    .iter()
+                    .filter_map(|mock| {
+                        let (status, hits) = mock.check_message(&mut state);
+                        (status != MatchStatus::Mismatch).then_some((*mock, status, hits))
+                    })
+                    .min_by_key(|(mock, status, _)| (std::cmp::Reverse(*status), mock.priority));
 
-                                let stream = active_mocks[0]
-                                    .responder
-                                    .handle(receiver_holder.take().unwrap());
-                                let sender = sender_holder.take().unwrap();
-                                let handle = tokio::task::spawn(async move {
-                                    stream
-                                        .map(|x| Ok(unconvert_message(x)))
-                                        .forward(sender)
-                                        .await
-                                });
-                                debug!("Spawned responder task");
-                                assert!(
-                                    sender_task.is_none(),
-                                    "sender task should not be overwritten"
-                                );
-                                sender_task = Some(handle);
-                            }
-                            None => {
-                                continue;
-                            }
-                        }
-                    }
-                }
+                let Some((active, _, hits)) = best else {
+                    active_mocks.clear();
+                    continue;
+                };
+                active_mocks = vec![active];
+                mask |= hits;
+                let stream = active
+                    .responder
+                    .handle(receiver_holder.take().expect("responder has not started"));
+                let sender = sender_holder.take().expect("socket has not been assigned");
+                sender_task = Some(tokio::task::spawn(async move {
+                    stream
+                        .map(|x| Ok(unconvert_message(x)))
+                        .forward(sender)
+                        .await
+                }));
             }
         }
     }

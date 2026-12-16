@@ -251,6 +251,38 @@ async fn mock_overloading_match() {
     assert!(server.mocks_pass().await);
 }
 
+/// A rejected session stays rejected even if a later message would match.
+#[tokio::test]
+async fn rejected_session_cannot_match_later() {
+    let server = MockServer::start().await;
+    for name in ["a", "b"] {
+        server
+            .register(
+                Mock::given(move |msg: &Message| match msg {
+                    Message::Binary(_) => Some(false),
+                    Message::Text(text) if text.as_str() == name => Some(true),
+                    _ => None,
+                })
+                .expect(0),
+            )
+            .await;
+    }
+
+    let (mut stream, _) = connect_async(server.uri())
+        .await
+        .expect("connect to server");
+    stream
+        .send(Message::binary(vec![1]))
+        .await
+        .expect("send rejected message");
+    stream
+        .send(Message::text("a"))
+        .await
+        .expect("send identifying message");
+    drop(stream);
+    server.verify().await;
+}
+
 pub struct FibonacciResponder;
 
 impl ResponseStream for FibonacciResponder {
