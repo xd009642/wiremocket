@@ -5,8 +5,8 @@ use futures::{
     Stream, StreamExt,
 };
 use std::sync::Arc;
-use tokio::sync::broadcast;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio::sync::{broadcast, mpsc};
+use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 use tracing::warn;
 use tungstenite::Message;
 
@@ -80,6 +80,64 @@ pub trait ResponseStream {
     fn handle(&self, input: broadcast::Receiver<Message>) -> BoxStream<'static, Message>;
 }
 
+type MessageMap = Arc<dyn Fn(Message) -> Message + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) enum Responder {
+    Map(MessageMap),
+    Stream(Arc<dyn ResponseStream + Send + Sync>),
+}
+
+pub(crate) enum ResponderInput {
+    Map(mpsc::Sender<Message>),
+    Stream(broadcast::Sender<Message>),
+}
+
+impl Responder {
+    pub(crate) fn new(responder: impl ResponseStream + Send + Sync + 'static) -> Self {
+        // set_responder also accepts MapResponder (including echo_response).
+        // Recognise it before type erasure so both builder paths get backpressure.
+        if let Some(map) = (&responder as &dyn std::any::Any).downcast_ref::<MapResponder>() {
+            Self::Map(map.map.clone())
+        } else {
+            Self::Stream(Arc::new(responder))
+        }
+    }
+
+    pub(crate) fn start(
+        &self,
+        pending: Vec<Message>,
+        tx: broadcast::Sender<Message>,
+        rx: broadcast::Receiver<Message>,
+    ) -> (ResponderInput, BoxStream<'static, Message>) {
+        match self {
+            Self::Map(map) => {
+                let (tx, rx) = mpsc::channel(128);
+                let map = map.clone();
+                let stream = stream::iter(pending)
+                    .chain(ReceiverStream::new(rx))
+                    .map(move |message| map(message));
+                (ResponderInput::Map(tx), stream.boxed())
+            }
+            Self::Stream(responder) => (ResponderInput::Stream(tx), responder.handle(rx)),
+        }
+    }
+}
+
+impl ResponderInput {
+    pub(crate) async fn send(&self, message: Message) {
+        match self {
+            Self::Map(tx) => {
+                let _ = tx.send(message).await;
+            }
+            Self::Stream(tx) => {
+                // Responders independent of client messages can drop their receiver.
+                let _ = tx.send(message);
+            }
+        }
+    }
+}
+
 /// Type to hold streaming responses where a stream of server messages independent of the client
 /// input is returned.
 pub struct StreamResponse {
@@ -111,9 +169,10 @@ pub fn pending() -> StreamResponse {
 }
 
 /// Responds with a 1-to-1 mapping of `Message->Message`. The server will return as many messages
-/// as the client sends.
+/// as the client sends. While several mocks are still eligible, the server buffers
+/// messages for replay if it selects this responder.
 pub struct MapResponder {
-    map: Arc<dyn Fn(Message) -> Message + Send + Sync + 'static>,
+    map: MessageMap,
 }
 
 impl MapResponder {

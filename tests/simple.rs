@@ -359,6 +359,44 @@ async fn echo_response_test() {
     assert!(server.mocks_pass().await);
 }
 
+/// A client can send a burst before reading and still receive every echo in order.
+#[tokio::test]
+async fn echo_burst() {
+    let by_path = Mock::given(path("echo")).set_responder(echo_response());
+    let by_message = Mock::given(|msg: &Message| {
+        matches!(msg, Message::Text(text) if text.as_str() == "512").then_some(true)
+    })
+    .response_map(|msg| msg);
+    for responder in [by_path, by_message] {
+        let server = MockServer::start().await;
+        server
+            .register(Mock::given(CloseFrameReceivedMatcher).expect(0))
+            .await;
+        server.register(responder.expect(1)).await;
+        let (mut stream, _) = connect_async(format!("{}/echo", server.uri()))
+            .await
+            .expect("connect to echo responder");
+        let messages = (0..1024).map(|i| Message::text(i.to_string()));
+        for message in messages.clone() {
+            stream.send(message).await.expect("send burst");
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for expected in messages {
+                let echo = stream
+                    .next()
+                    .await
+                    .expect("stream ended")
+                    .expect("read echo");
+                assert_eq!(echo, expected);
+            }
+        })
+        .await
+        .expect("missing echoes");
+        drop(stream);
+        server.verify().await;
+    }
+}
+
 #[tokio::test]
 #[traced_test]
 async fn map_response_test() {

@@ -1,4 +1,5 @@
 //! Code related to starting, running and interacting with the mock websocket server.
+use crate::responder::Responder;
 use crate::*;
 use axum::{
     extract::{
@@ -184,26 +185,39 @@ async fn handle_socket(
     mut selected: Option<(Mock, MatchMask)>,
 ) {
     let (sender, mut receiver) = socket.split();
-    let (msg_tx, msg_rx) = broadcast::channel(128);
+    let (tx, rx) = broadcast::channel(128);
+    let mut pending = Vec::new();
     let mut state = MatchState::new();
     let (active, mut mask) = loop {
         if let Some(active) = selected {
             break active;
         }
+        if candidates.is_empty() {
+            drop(pending);
+            while let Some(Ok(_)) = receiver.next().await {}
+            return;
+        }
         let Some(Ok(msg)) = receiver.next().await else {
             return;
         };
-        if candidates.is_empty() {
-            continue;
-        }
         state.evict();
         let msg = convert_message(msg);
-        let _ = msg_tx.send(msg.clone());
+        // The identifying message may arrive after the broadcast history has
+        // rolled over. Only a possible one-to-one responder needs a full replay.
+        let _ = tx.send(msg.clone());
+        if candidates
+            .iter()
+            .any(|mock| matches!(mock.responder, Responder::Map(_)))
+        {
+            pending.push(msg.clone());
+        } else {
+            pending.clear();
+        }
         state.push_message(msg);
         selected = select_mock(&mut candidates, |mock| mock.check_message(&mut state));
     };
     drop(candidates);
-    let stream = active.responder.handle(msg_rx);
+    let (input, stream) = active.responder.start(pending, tx, rx);
     let sender_task = tokio::task::spawn(async move {
         stream
             .map(|x| Ok(unconvert_message(x)))
@@ -215,7 +229,7 @@ async fn handle_socket(
     while let Some(Ok(msg)) = receiver.next().await {
         state.evict();
         let msg = convert_message(msg);
-        let _ = msg_tx.send(msg.clone());
+        input.send(msg.clone()).await;
         state.push_message(msg);
         let (status, message_mask) = active.check_message(&mut state);
         mask |= message_mask;

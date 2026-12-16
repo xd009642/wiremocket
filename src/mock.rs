@@ -1,6 +1,6 @@
 //! A [`Mock`] will match requests, check they match preconditions and initiate the server
 //! responses. This is the core of the server behaviour.
-use crate::responder::{pending, MapResponder, ResponseStream, StreamResponse};
+use crate::responder::{pending, MapResponder, Responder, ResponseStream, StreamResponse};
 use crate::*;
 use axum::http::header::HeaderMap;
 use futures::stream::Stream;
@@ -67,7 +67,7 @@ pub(crate) enum MatchStatus {
 #[derive(Clone)]
 pub struct Mock {
     matcher: Vec<Arc<dyn Match + Send + Sync + 'static>>,
-    pub(crate) responder: Arc<dyn ResponseStream + Send + Sync + 'static>,
+    pub(crate) responder: Responder,
     pub(crate) expected_calls: Arc<Times>,
     pub(crate) calls: Arc<AtomicU64>,
     pub(crate) name: Option<String>,
@@ -79,7 +79,7 @@ impl Mock {
     pub fn given(matcher: impl Match + Send + Sync + 'static) -> MockBuilder {
         MockBuilder {
             matcher: vec![Arc::new(matcher)],
-            responder: Arc::new(pending()),
+            responder: Responder::new(pending()),
             name: None,
             priority: 5,
         }
@@ -158,7 +158,7 @@ impl Mock {
 /// A fluent builder to construct a [`Mock`] instance given matchers and a [`ResponseStream`].
 pub struct MockBuilder {
     matcher: Vec<Arc<dyn Match + Send + Sync + 'static>>,
-    pub(crate) responder: Arc<dyn ResponseStream + Send + Sync + 'static>,
+    pub(crate) responder: Responder,
     pub(crate) name: Option<String>,
     pub(crate) priority: u8,
 }
@@ -231,27 +231,25 @@ impl MockBuilder {
     /// Sets a responder for the `Mock`. If you have a simpler function you can use
     /// `Mock::one_to_one_response` or `Mock::response_stream` to determine how the `Mock` responds.
     pub fn set_responder(mut self, responder: impl ResponseStream + Send + Sync + 'static) -> Self {
-        self.responder = Arc::new(responder);
+        self.responder = Responder::new(responder);
         self
     }
 
     /// This `Mock` will respond with a stream of `Messages` independent of the inputs received.
-    pub fn response_stream<F, S>(mut self, ctor: F) -> Self
+    pub fn response_stream<F, S>(self, ctor: F) -> Self
     where
         F: Fn() -> S + Send + Sync + 'static,
         S: Stream<Item = Message> + Send + Sync + 'static,
     {
-        self.responder = Arc::new(StreamResponse::new(ctor));
-        self
+        self.set_responder(StreamResponse::new(ctor))
     }
 
     /// For each `Message` from the client respond with a `Message`.
-    pub fn response_map<F>(mut self, map_fn: F) -> Self
+    pub fn response_map<F>(self, map_fn: F) -> Self
     where
         F: Fn(Message) -> Message + Send + Sync + 'static,
     {
-        self.responder = Arc::new(MapResponder::new(map_fn));
-        self
+        self.set_responder(MapResponder::new(map_fn))
     }
 }
 
