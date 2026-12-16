@@ -283,6 +283,39 @@ async fn rejected_session_cannot_match_later() {
     server.verify().await;
 }
 
+/// An irrelevant message leaves both mocks eligible until one recognises the stream.
+#[tokio::test]
+async fn later_message_selects_mock() {
+    let server = MockServer::start().await;
+    for (name, calls) in [("a", 0), ("b", 1)] {
+        server
+            .register(
+                Mock::given(move |msg: &Message| (msg == &Message::text(name)).then_some(true))
+                    .response_map(move |_| Message::text(name))
+                    .expect(calls),
+            )
+            .await;
+    }
+
+    let (mut stream, _) = connect_async(server.uri())
+        .await
+        .expect("connect to server");
+    for text in ["noise", "b"] {
+        stream
+            .send(Message::text(text))
+            .await
+            .expect("send message");
+    }
+    let response = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("response timed out")
+        .expect("stream ended")
+        .expect("read response");
+    assert_eq!(response, Message::text("b"));
+    drop(stream);
+    server.verify().await;
+}
+
 pub struct FibonacciResponder;
 
 impl ResponseStream for FibonacciResponder {

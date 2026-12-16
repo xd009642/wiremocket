@@ -36,12 +36,30 @@ pub struct MockServer {
     active_requests: Mutex<watch::Receiver<usize>>,
 }
 
-#[derive(Debug)]
-struct ActiveMockCandidate {
-    index: usize,
-    mock_status: MatchStatus,
-    priority: u8,
-    mask: u64,
+/// Discard rejections and keep potential mocks in registration order until
+/// there is positive evidence for at least one candidate.
+fn select_mock(
+    candidates: &mut Vec<Mock>,
+    mut check: impl FnMut(&Mock) -> (MatchStatus, u64),
+) -> Option<(Mock, u64)> {
+    let mut best: Option<(Mock, MatchStatus, u64)> = None;
+    candidates.retain(|mock| {
+        let (status, mask) = check(mock);
+        debug!("Mock status: {:?}", status);
+        match status {
+            MatchStatus::Mismatch => false,
+            MatchStatus::Potential => true,
+            MatchStatus::Partial | MatchStatus::Full => {
+                if best.as_ref().is_none_or(|(current, previous, _)| {
+                    status > *previous || (status == *previous && mock.priority < current.priority)
+                }) {
+                    best = Some((mock.clone(), status, mask));
+                }
+                false
+            }
+        }
+    });
+    best.map(|(mock, _, mask)| (mock, mask))
 }
 
 async fn ws_handler_pathless(
@@ -71,51 +89,17 @@ async fn ws_handler(
     request_counter: Extension<watch::Sender<usize>>,
 ) -> Response {
     request_counter.send_modify(|x| *x += 1);
-    let mut active_mocks = vec![];
-    let mut matched_mock: Option<ActiveMockCandidate> = None;
-    let mut current_mask = 0;
-    {
-        debug!("checking request level matches");
-        let mocks = mocks.read().await.clone();
-        for (index, mock) in mocks.iter().enumerate() {
-            let (mock_status, mask) = mock.check_request(&path, &headers, &params);
-            debug!("Mock status: {:?}", mock_status);
-            if mock_status != MatchStatus::Mismatch {
-                active_mocks.push(index);
-            }
-
-            if matches!(mock_status, MatchStatus::Full | MatchStatus::Partial) {
-                if let Some(best_match) = &mut matched_mock {
-                    if mock_status > best_match.mock_status
-                        || (mock_status == best_match.mock_status
-                            && mock.priority < best_match.priority)
-                    {
-                        best_match.index = index;
-                        best_match.mock_status = mock_status;
-                        best_match.priority = mock.priority;
-                        best_match.mask = mask;
-                    }
-                } else {
-                    matched_mock = Some(ActiveMockCandidate {
-                        index,
-                        mock_status,
-                        priority: mock.priority,
-                        mask,
-                    });
-                }
-            }
-        }
+    let mut candidates = mocks.read().await.clone();
+    let mut selected = select_mock(&mut candidates, |mock| {
+        mock.check_request(&path, &headers, &params)
+    });
+    // A sole candidate can start a server-initiated stream before any client input.
+    if selected.is_none() && candidates.len() == 1 {
+        selected = candidates.pop().map(|mock| (mock, 0));
     }
-
-    if let Some(active) = matched_mock {
-        active_mocks = vec![active.index];
-        current_mask = active.mask;
-    }
-
     debug!("about to upgrade websocket connection");
     ws.on_upgrade(move |socket| async move {
-        let res =
-            tokio::task::spawn(handle_socket(socket, mocks.0, active_mocks, current_mask)).await;
+        let res = tokio::task::spawn(handle_socket(socket, candidates, selected)).await;
         if let Err(res) = res {
             error!("Task panicked: {}", res);
         }
@@ -152,104 +136,54 @@ fn unconvert_message(msg: Message) -> AxumMessage {
 
 async fn handle_socket(
     socket: WebSocket,
-    mocks: MockList,
-    active_mocks: Vec<usize>,
-    mut mask: u64,
+    mut candidates: Vec<Mock>,
+    mut selected: Option<(Mock, u64)>,
 ) {
-    debug!("Active mock indexes are: {:?}", active_mocks);
-
-    let mut no_mismatch = true;
-
-    // Clone the mocks present when the connection comes in
-    let mocks: Vec<Mock> = mocks.read().await.clone();
-    let mut active_mocks = active_mocks
-        .iter()
-        .filter_map(|m| mocks.get(*m))
-        .collect::<Vec<&Mock>>();
-
     let (sender, mut receiver) = socket.split();
     let (msg_tx, msg_rx) = broadcast::channel(128);
-
-    let mut receiver_holder = Some(msg_rx);
-    let mut sender_holder = Some(sender);
-
-    let mut sender_task = if active_mocks.len() == 1 {
-        let stream = active_mocks[0]
-            .responder
-            .handle(receiver_holder.take().unwrap());
-        let sender = sender_holder.take().unwrap();
-        let handle = tokio::task::spawn(async move {
-            stream
-                .map(|x| Ok(unconvert_message(x)))
-                .forward(sender)
-                .await
-        });
-        debug!("Spawned responder task");
-        Some(handle)
-    } else {
-        debug!("Ambiguous matching, responder launch pending");
-        None
-    };
-
     let mut state = MatchState::new();
-
-    while let Some(msg) = receiver.next().await {
+    let (active, mut mask) = loop {
+        if let Some(active) = selected {
+            break active;
+        }
+        let Some(Ok(msg)) = receiver.next().await else {
+            return;
+        };
+        if candidates.is_empty() {
+            continue;
+        }
         state.evict();
-        if let Ok(msg) = msg {
-            let msg = convert_message(msg);
-            if let Err(_) = msg_tx.send(msg.clone()) {
-                error!("Dropping messages");
-            }
-            state.push_message(msg);
-            if active_mocks.len() == 1 {
-                let (status, message_mask) = active_mocks[0].check_message(&mut state);
-                mask |= message_mask;
-                debug!("Active mock status: {:?}", status);
+        let msg = convert_message(msg);
+        let _ = msg_tx.send(msg.clone());
+        state.push_message(msg);
+        selected = select_mock(&mut candidates, |mock| mock.check_message(&mut state));
+    };
+    drop(candidates);
+    let stream = active.responder.handle(msg_rx);
+    let sender_task = tokio::task::spawn(async move {
+        stream
+            .map(|x| Ok(unconvert_message(x)))
+            .forward(sender)
+            .await
+    });
 
-                if status == MatchStatus::Mismatch {
-                    no_mismatch = false;
-                }
-            } else {
-                let best = active_mocks
-                    .iter()
-                    .filter_map(|mock| {
-                        let (status, hits) = mock.check_message(&mut state);
-                        (status != MatchStatus::Mismatch).then_some((*mock, status, hits))
-                    })
-                    .min_by_key(|(mock, status, _)| (std::cmp::Reverse(*status), mock.priority));
-
-                let Some((active, _, hits)) = best else {
-                    active_mocks.clear();
-                    continue;
-                };
-                active_mocks = vec![active];
-                mask |= hits;
-                let stream = active
-                    .responder
-                    .handle(receiver_holder.take().expect("responder has not started"));
-                let sender = sender_holder.take().expect("socket has not been assigned");
-                sender_task = Some(tokio::task::spawn(async move {
-                    stream
-                        .map(|x| Ok(unconvert_message(x)))
-                        .forward(sender)
-                        .await
-                }));
-            }
+    let mut no_mismatch = true;
+    while let Some(Ok(msg)) = receiver.next().await {
+        state.evict();
+        let msg = convert_message(msg);
+        let _ = msg_tx.send(msg.clone());
+        state.push_message(msg);
+        let (status, message_mask) = active.check_message(&mut state);
+        mask |= message_mask;
+        if status == MatchStatus::Mismatch {
+            no_mismatch = false;
         }
     }
-    if let [active] = active_mocks.as_slice() {
-        debug!(
-            "Checking actual mask {:b} vs expected {:b}",
-            mask,
-            active.expected_mask()
-        );
-        if mask == active.expected_mask() && no_mismatch {
-            active.register_hit();
-        }
+
+    if mask == active.expected_mask() && no_mismatch {
+        active.register_hit();
     }
-    if let Some(sender_task) = sender_task {
-        sender_task.abort();
-    }
+    sender_task.abort();
 }
 
 impl MockServerBuilder {
