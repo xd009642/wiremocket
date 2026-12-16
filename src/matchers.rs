@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use tungstenite::Message;
 
-/// Match exactly the path of a request.
+/// Match the decoded request path exactly, with an optional leading slash.
 pub struct PathExactMatcher(String);
 
 /// Shorthand for [`PathExactMatcher::new`].
@@ -39,7 +39,7 @@ impl Match for PathExactMatcher {
         _headers: &HeaderMap,
         _query: &HashMap<String, String>,
     ) -> Option<bool> {
-        Some(self.0 == path)
+        Some(self.0 == path || self.0.strip_prefix('/') == Some(path))
     }
 }
 

@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
+- Accept paths with or without a leading slash
 - Match literal commas in header values while preserving ordered list matching
 - Preserve non-ASCII bytes in exact header matches
 - Track all 65 matchers without overflowing the match mask

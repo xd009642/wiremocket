@@ -123,6 +123,26 @@ async fn match_path() {
     server.verify().await;
 }
 
+/// The leading slash is optional for both root and nested paths.
+#[tokio::test]
+async fn match_path_with_leading_slash() {
+    for url_path in ["/", "/api/stream"] {
+        let server = MockServer::start().await;
+        server
+            .register(
+                Mock::given(path(url_path))
+                    .add_matcher(path(&url_path[1..]))
+                    .expect(1),
+            )
+            .await;
+        let (stream, _) = connect_async(format!("{}{url_path}", server.uri()))
+            .await
+            .expect("connect to requested path");
+        drop(stream);
+        server.verify().await;
+    }
+}
+
 #[tokio::test]
 #[traced_test]
 async fn header_exists() {
