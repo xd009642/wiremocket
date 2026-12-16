@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
+- Send complete raw response frames and close cleanly on unsupported frames
 - Accept paths with or without a leading slash
 - Match literal commas in header values while preserving ordered list matching
 - Preserve non-ASCII bytes in exact header matches

@@ -17,7 +17,13 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot, watch, Mutex};
 use tracing::{debug, error, Instrument};
 use tungstenite::{
-    protocol::{frame::Utf8Bytes, CloseFrame},
+    protocol::{
+        frame::{
+            coding::{CloseCode, Control, Data, OpCode},
+            Frame, Utf8Bytes,
+        },
+        CloseFrame,
+    },
     Message,
 };
 
@@ -130,7 +136,45 @@ fn unconvert_message(msg: Message) -> AxumMessage {
             code: cf.code.into(),
             reason: cf.reason.as_str().into(),
         })),
-        Message::Frame(_) => unreachable!(),
+        Message::Frame(frame) => convert_frame(frame).unwrap_or_else(|| {
+            AxumMessage::Close(Some(AxumCloseFrame {
+                code: axum::extract::ws::close_code::ERROR,
+                reason: "Unsupported responder frame".into(),
+            }))
+        }),
+    }
+}
+
+// Axum can send only complete messages. Reject frames that would lose
+// fragmentation or extension information when converted.
+fn convert_frame(frame: Frame) -> Option<AxumMessage> {
+    let header = frame.header();
+    if !header.is_final || header.rsv1 || header.rsv2 || header.rsv3 || header.mask.is_some() {
+        return None;
+    }
+    let opcode = header.opcode;
+    let payload = frame.into_payload();
+    match opcode {
+        OpCode::Data(Data::Text) => Some(AxumMessage::Text(payload.try_into().ok()?)),
+        OpCode::Data(Data::Binary) => Some(AxumMessage::Binary(payload)),
+        OpCode::Control(_) if payload.len() > 125 => None,
+        OpCode::Control(Control::Ping) => Some(AxumMessage::Ping(payload)),
+        OpCode::Control(Control::Pong) => Some(AxumMessage::Pong(payload)),
+        OpCode::Control(Control::Close) if payload.is_empty() => Some(AxumMessage::Close(None)),
+        OpCode::Control(Control::Close) => {
+            let [hi, lo, reason @ ..] = &payload[..] else {
+                return None;
+            };
+            let code = u16::from_be_bytes([*hi, *lo]);
+            if !CloseCode::from(code).is_allowed() {
+                return None;
+            }
+            Some(AxumMessage::Close(Some(AxumCloseFrame {
+                code,
+                reason: std::str::from_utf8(reason).ok()?.into(),
+            })))
+        }
+        _ => None,
     }
 }
 
@@ -314,6 +358,25 @@ impl Drop for MockServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A close frame must preserve the reason and status code.
+    #[test]
+    fn raw_close_frame() {
+        let close = CloseFrame {
+            code: CloseCode::Normal,
+            reason: "done".into(),
+        };
+        let response = unconvert_message(Message::Frame(Frame::close(Some(close.clone()))));
+        assert_eq!(convert_message(response), Message::Close(Some(close)));
+    }
+
+    /// Sending only a fragment as a whole message would corrupt the response.
+    #[test]
+    fn incomplete_frame_closes_connection() {
+        let frame = Frame::message(vec![1], OpCode::Data(Data::Binary), false);
+        let response = unconvert_message(Message::Frame(frame));
+        assert!(matches!(response, AxumMessage::Close(Some(_))));
+    }
 
     #[tokio::test]
     async fn supply_own_listener() {

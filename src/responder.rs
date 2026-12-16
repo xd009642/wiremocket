@@ -30,6 +30,8 @@ use tungstenite::Message;
 /// never outputs a message.
 pub trait ResponseStream {
     /// Given a broadcast of messages from the client returns a stream of responses.
+    /// Raw frames must represent complete, unmasked messages without extensions.
+    /// An unsupported frame closes the connection with a server error.
     ///
     /// # Implementing
     ///

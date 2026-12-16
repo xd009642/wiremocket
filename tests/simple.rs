@@ -4,6 +4,7 @@ use serde_json::json;
 use tokio_tungstenite::connect_async;
 use tracing_test::traced_test;
 use tungstenite::client::IntoClientRequest;
+use tungstenite::protocol::frame::Frame;
 use tungstenite::Message;
 use wiremocket::prelude::*;
 
@@ -392,6 +393,34 @@ async fn map_response_test() {
     std::mem::drop(stream);
 
     assert!(server.mocks_pass().await);
+}
+
+/// A raw ping from a response map reaches the client with its payload intact.
+#[tokio::test]
+async fn raw_frame_response() {
+    let server = MockServer::start().await;
+    server
+        .register(
+            Mock::given(path("frames"))
+                .response_map(|_| Message::Frame(Frame::ping(vec![42])))
+                .expect(1),
+        )
+        .await;
+    let (mut stream, _) = connect_async(format!("{}/frames", server.uri()))
+        .await
+        .expect("connect to frame responder");
+    stream
+        .send(Message::text("ping"))
+        .await
+        .expect("request a frame");
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("frame response timed out")
+        .expect("stream ended")
+        .expect("read frame");
+    assert_eq!(reply, Message::Ping(vec![42].into()));
+    drop(stream);
+    server.verify().await;
 }
 
 #[tokio::test]
