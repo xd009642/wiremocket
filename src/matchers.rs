@@ -86,19 +86,12 @@ impl Match for HeaderExactMatcher {
         headers: &HeaderMap,
         _query: &HashMap<String, String>,
     ) -> Option<bool> {
-        let values = headers
-            .get_all(&self.0)
+        let values = headers.get_all(&self.0);
+        let parts = values
             .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| {
-                v.split(',')
-                    .map(str::trim)
-                    .filter_map(|v| HeaderValue::from_str(v).ok())
-            })
-            .collect::<Vec<_>>();
-
-        // Order matters
-        Some(values == self.1)
+            .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
+            .map(<[u8]>::trim_ascii);
+        Some(parts.eq(self.1.iter().map(HeaderValue::as_bytes)))
     }
 }
 
@@ -271,5 +264,23 @@ pub mod json {
                 _ => None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Opaque header bytes participate in exact matches and cannot count as absent.
+    #[test]
+    fn exact_header_with_non_ascii_bytes() {
+        let value = HeaderValue::from_bytes(b"caf\xe9").expect("valid opaque header");
+        let mut request = HeaderMap::new();
+        request.insert("x-name", value.clone());
+        let query = HashMap::new();
+        let present = headers("x-name", vec![value]);
+        let absent = headers("x-name", Vec::<HeaderValue>::new());
+        assert_eq!(present.request_match("", &request, &query), Some(true));
+        assert_eq!(absent.request_match("", &request, &query), Some(false));
     }
 }
