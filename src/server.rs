@@ -40,9 +40,9 @@ pub struct MockServer {
 /// there is positive evidence for at least one candidate.
 fn select_mock(
     candidates: &mut Vec<Mock>,
-    mut check: impl FnMut(&Mock) -> (MatchStatus, u64),
-) -> Option<(Mock, u64)> {
-    let mut best: Option<(Mock, MatchStatus, u64)> = None;
+    mut check: impl FnMut(&Mock) -> (MatchStatus, MatchMask),
+) -> Option<(Mock, MatchMask)> {
+    let mut best: Option<(Mock, MatchStatus, MatchMask)> = None;
     candidates.retain(|mock| {
         let (status, mask) = check(mock);
         debug!("Mock status: {:?}", status);
@@ -137,7 +137,7 @@ fn unconvert_message(msg: Message) -> AxumMessage {
 async fn handle_socket(
     socket: WebSocket,
     mut candidates: Vec<Mock>,
-    mut selected: Option<(Mock, u64)>,
+    mut selected: Option<(Mock, MatchMask)>,
 ) {
     let (sender, mut receiver) = socket.split();
     let (msg_tx, msg_rx) = broadcast::channel(128);

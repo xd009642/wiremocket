@@ -13,6 +13,9 @@ use tokio::sync::RwLock;
 
 pub(crate) type MockList = Arc<RwLock<Vec<Mock>>>;
 
+// MockBuilder accepts up to 65 matchers, one bit per matcher.
+pub(crate) type MatchMask = u128;
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord, Hash)]
 pub(crate) enum MatchStatus {
     /// One or more matchers return Some(false)
@@ -96,7 +99,7 @@ impl Mock {
         path: &str,
         headers: &HeaderMap,
         params: &HashMap<String, String>,
-    ) -> (MatchStatus, u64) {
+    ) -> (MatchStatus, MatchMask) {
         let values = self
             .matcher
             .iter()
@@ -106,7 +109,7 @@ impl Mock {
         self.check_matcher_responses(&values)
     }
 
-    pub(crate) fn check_message(&self, state: &mut MatchState) -> (MatchStatus, u64) {
+    pub(crate) fn check_message(&self, state: &mut MatchState) -> (MatchStatus, MatchMask) {
         let values = self
             .matcher
             .iter()
@@ -116,15 +119,18 @@ impl Mock {
         self.check_matcher_responses(&values)
     }
 
-    pub(crate) fn check_matcher_responses(&self, values: &[Option<bool>]) -> (MatchStatus, u64) {
+    pub(crate) fn check_matcher_responses(
+        &self,
+        values: &[Option<bool>],
+    ) -> (MatchStatus, MatchMask) {
         if values.iter().copied().all(can_consider) {
             let contains_true = values.contains(&Some(true));
             let contains_none = values.contains(&None);
 
             if contains_true {
-                let mut current_mask = 0u64;
+                let mut current_mask: MatchMask = 0;
                 for (i, _val) in values.iter().enumerate().filter(|(_, i)| **i == Some(true)) {
-                    current_mask |= 1 << i as u64;
+                    current_mask |= 1 << i;
                 }
 
                 if !contains_none {
@@ -140,8 +146,8 @@ impl Mock {
         }
     }
 
-    pub(crate) fn expected_mask(&self) -> u64 {
-        u64::MAX >> (64 - self.matcher.len() as u64)
+    pub(crate) fn expected_mask(&self) -> MatchMask {
+        (1 << self.matcher.len()) - 1
     }
 
     pub(crate) fn register_hit(&self) {
@@ -246,5 +252,28 @@ impl MockBuilder {
     {
         self.responder = Arc::new(MapResponder::new(map_fn));
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matchers::{path, CloseFrameReceivedMatcher};
+
+    /// Each supported matcher must have its own bit, including the last one.
+    #[test]
+    fn all_matchers_contribute_to_a_hit() {
+        let mut builder = Mock::given(path("stream"));
+        for _ in 1..64 {
+            builder = builder.add_matcher(path("stream"));
+        }
+        let mock = builder.add_matcher(CloseFrameReceivedMatcher).expect(1);
+        let (status, request) = mock.check_request("stream", &HeaderMap::new(), &HashMap::new());
+        assert_eq!(status, MatchStatus::Partial);
+        assert_ne!(request, mock.expected_mask());
+        let mut state = MatchState::new();
+        state.push_message(Message::Close(None));
+        let (_, close) = mock.check_message(&mut state);
+        assert_eq!(request | close, mock.expected_mask());
     }
 }

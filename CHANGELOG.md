@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
+- Track all 65 matchers without overflowing the match mask
 - Wait for an identifying message before choosing between potential mocks
 - Exclude mocks that rejected a message from selection
 - Avoid a panic when a connection closes without a matching mock
