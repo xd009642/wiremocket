@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Fixed
+- Preserve order and prevent dropped replies during message bursts
+- Send complete raw response frames and close cleanly on unsupported frames
+- Accept paths with or without a leading slash
+- Match literal commas in header values while preserving ordered list matching
+- Preserve non-ASCII bytes in exact header matches
+- Track all 65 matchers without overflowing the match mask
+- Wait for an identifying message before choosing between potential mocks
+- Exclude mocks that rejected a message from selection
+- Avoid a panic when a connection closes without a matching mock
+
 ## [0.3.2] - 2026-04-01
 ### Changed
 - Update tungstenite to 0.29.0

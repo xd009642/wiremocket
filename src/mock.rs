@@ -1,6 +1,6 @@
 //! A [`Mock`] will match requests, check they match preconditions and initiate the server
 //! responses. This is the core of the server behaviour.
-use crate::responder::{pending, MapResponder, ResponseStream, StreamResponse};
+use crate::responder::{pending, MapResponder, Responder, ResponseStream, StreamResponse};
 use crate::*;
 use axum::http::header::HeaderMap;
 use futures::stream::Stream;
@@ -12,6 +12,9 @@ use std::sync::{
 use tokio::sync::RwLock;
 
 pub(crate) type MockList = Arc<RwLock<Vec<Mock>>>;
+
+// MockBuilder accepts up to 65 matchers, one bit per matcher.
+pub(crate) type MatchMask = u128;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord, Hash)]
 pub(crate) enum MatchStatus {
@@ -64,7 +67,7 @@ pub(crate) enum MatchStatus {
 #[derive(Clone)]
 pub struct Mock {
     matcher: Vec<Arc<dyn Match + Send + Sync + 'static>>,
-    pub(crate) responder: Arc<dyn ResponseStream + Send + Sync + 'static>,
+    pub(crate) responder: Responder,
     pub(crate) expected_calls: Arc<Times>,
     pub(crate) calls: Arc<AtomicU64>,
     pub(crate) name: Option<String>,
@@ -76,7 +79,7 @@ impl Mock {
     pub fn given(matcher: impl Match + Send + Sync + 'static) -> MockBuilder {
         MockBuilder {
             matcher: vec![Arc::new(matcher)],
-            responder: Arc::new(pending()),
+            responder: Responder::new(pending()),
             name: None,
             priority: 5,
         }
@@ -96,7 +99,7 @@ impl Mock {
         path: &str,
         headers: &HeaderMap,
         params: &HashMap<String, String>,
-    ) -> (MatchStatus, u64) {
+    ) -> (MatchStatus, MatchMask) {
         let values = self
             .matcher
             .iter()
@@ -106,7 +109,7 @@ impl Mock {
         self.check_matcher_responses(&values)
     }
 
-    pub(crate) fn check_message(&self, state: &mut MatchState) -> (MatchStatus, u64) {
+    pub(crate) fn check_message(&self, state: &mut MatchState) -> (MatchStatus, MatchMask) {
         let values = self
             .matcher
             .iter()
@@ -116,15 +119,18 @@ impl Mock {
         self.check_matcher_responses(&values)
     }
 
-    pub(crate) fn check_matcher_responses(&self, values: &[Option<bool>]) -> (MatchStatus, u64) {
+    pub(crate) fn check_matcher_responses(
+        &self,
+        values: &[Option<bool>],
+    ) -> (MatchStatus, MatchMask) {
         if values.iter().copied().all(can_consider) {
             let contains_true = values.contains(&Some(true));
             let contains_none = values.contains(&None);
 
             if contains_true {
-                let mut current_mask = 0u64;
+                let mut current_mask: MatchMask = 0;
                 for (i, _val) in values.iter().enumerate().filter(|(_, i)| **i == Some(true)) {
-                    current_mask |= 1 << i as u64;
+                    current_mask |= 1 << i;
                 }
 
                 if !contains_none {
@@ -140,8 +146,8 @@ impl Mock {
         }
     }
 
-    pub(crate) fn expected_mask(&self) -> u64 {
-        u64::MAX >> (64 - self.matcher.len() as u64)
+    pub(crate) fn expected_mask(&self) -> MatchMask {
+        (1 << self.matcher.len()) - 1
     }
 
     pub(crate) fn register_hit(&self) {
@@ -152,7 +158,7 @@ impl Mock {
 /// A fluent builder to construct a [`Mock`] instance given matchers and a [`ResponseStream`].
 pub struct MockBuilder {
     matcher: Vec<Arc<dyn Match + Send + Sync + 'static>>,
-    pub(crate) responder: Arc<dyn ResponseStream + Send + Sync + 'static>,
+    pub(crate) responder: Responder,
     pub(crate) name: Option<String>,
     pub(crate) priority: u8,
 }
@@ -225,26 +231,47 @@ impl MockBuilder {
     /// Sets a responder for the `Mock`. If you have a simpler function you can use
     /// `Mock::one_to_one_response` or `Mock::response_stream` to determine how the `Mock` responds.
     pub fn set_responder(mut self, responder: impl ResponseStream + Send + Sync + 'static) -> Self {
-        self.responder = Arc::new(responder);
+        self.responder = Responder::new(responder);
         self
     }
 
     /// This `Mock` will respond with a stream of `Messages` independent of the inputs received.
-    pub fn response_stream<F, S>(mut self, ctor: F) -> Self
+    pub fn response_stream<F, S>(self, ctor: F) -> Self
     where
         F: Fn() -> S + Send + Sync + 'static,
         S: Stream<Item = Message> + Send + Sync + 'static,
     {
-        self.responder = Arc::new(StreamResponse::new(ctor));
-        self
+        self.set_responder(StreamResponse::new(ctor))
     }
 
     /// For each `Message` from the client respond with a `Message`.
-    pub fn response_map<F>(mut self, map_fn: F) -> Self
+    pub fn response_map<F>(self, map_fn: F) -> Self
     where
         F: Fn(Message) -> Message + Send + Sync + 'static,
     {
-        self.responder = Arc::new(MapResponder::new(map_fn));
-        self
+        self.set_responder(MapResponder::new(map_fn))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matchers::{path, CloseFrameReceivedMatcher};
+
+    /// Each supported matcher must have its own bit, including the last one.
+    #[test]
+    fn all_matchers_contribute_to_a_hit() {
+        let mut builder = Mock::given(path("stream"));
+        for _ in 1..64 {
+            builder = builder.add_matcher(path("stream"));
+        }
+        let mock = builder.add_matcher(CloseFrameReceivedMatcher).expect(1);
+        let (status, request) = mock.check_request("stream", &HeaderMap::new(), &HashMap::new());
+        assert_eq!(status, MatchStatus::Partial);
+        assert_ne!(request, mock.expected_mask());
+        let mut state = MatchState::new();
+        state.push_message(Message::Close(None));
+        let (_, close) = mock.check_message(&mut state);
+        assert_eq!(request | close, mock.expected_mask());
     }
 }
