@@ -1,4 +1,5 @@
 //! Code related to starting, running and interacting with the mock websocket server.
+use crate::responder::Responder;
 use crate::*;
 use axum::{
     extract::{
@@ -17,7 +18,13 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot, watch, Mutex};
 use tracing::{debug, error, Instrument};
 use tungstenite::{
-    protocol::{frame::Utf8Bytes, CloseFrame},
+    protocol::{
+        frame::{
+            coding::{CloseCode, Control, Data, OpCode},
+            Frame, Utf8Bytes,
+        },
+        CloseFrame,
+    },
     Message,
 };
 
@@ -36,12 +43,30 @@ pub struct MockServer {
     active_requests: Mutex<watch::Receiver<usize>>,
 }
 
-#[derive(Debug)]
-struct ActiveMockCandidate {
-    index: usize,
-    mock_status: MatchStatus,
-    priority: u8,
-    mask: u64,
+/// Discard rejections and keep potential mocks in registration order until
+/// there is positive evidence for at least one candidate.
+fn select_mock(
+    candidates: &mut Vec<Mock>,
+    mut check: impl FnMut(&Mock) -> (MatchStatus, MatchMask),
+) -> Option<(Mock, MatchMask)> {
+    let mut best: Option<(Mock, MatchStatus, MatchMask)> = None;
+    candidates.retain(|mock| {
+        let (status, mask) = check(mock);
+        debug!("Mock status: {:?}", status);
+        match status {
+            MatchStatus::Mismatch => false,
+            MatchStatus::Potential => true,
+            MatchStatus::Partial | MatchStatus::Full => {
+                if best.as_ref().is_none_or(|(current, previous, _)| {
+                    status > *previous || (status == *previous && mock.priority < current.priority)
+                }) {
+                    best = Some((mock.clone(), status, mask));
+                }
+                false
+            }
+        }
+    });
+    best.map(|(mock, _, mask)| (mock, mask))
 }
 
 async fn ws_handler_pathless(
@@ -71,51 +96,17 @@ async fn ws_handler(
     request_counter: Extension<watch::Sender<usize>>,
 ) -> Response {
     request_counter.send_modify(|x| *x += 1);
-    let mut active_mocks = vec![];
-    let mut matched_mock: Option<ActiveMockCandidate> = None;
-    let mut current_mask = 0;
-    {
-        debug!("checking request level matches");
-        let mocks = mocks.read().await.clone();
-        for (index, mock) in mocks.iter().enumerate() {
-            let (mock_status, mask) = mock.check_request(&path, &headers, &params);
-            debug!("Mock status: {:?}", mock_status);
-            if mock_status != MatchStatus::Mismatch {
-                active_mocks.push(index);
-            }
-
-            if matches!(mock_status, MatchStatus::Full | MatchStatus::Partial) {
-                if let Some(best_match) = &mut matched_mock {
-                    if mock_status > best_match.mock_status
-                        || (mock_status == best_match.mock_status
-                            && mock.priority < best_match.priority)
-                    {
-                        best_match.index = index;
-                        best_match.mock_status = mock_status;
-                        best_match.priority = mock.priority;
-                        best_match.mask = mask;
-                    }
-                } else {
-                    matched_mock = Some(ActiveMockCandidate {
-                        index,
-                        mock_status,
-                        priority: mock.priority,
-                        mask,
-                    });
-                }
-            }
-        }
+    let mut candidates = mocks.read().await.clone();
+    let mut selected = select_mock(&mut candidates, |mock| {
+        mock.check_request(&path, &headers, &params)
+    });
+    // A sole candidate can start a server-initiated stream before any client input.
+    if selected.is_none() && candidates.len() == 1 {
+        selected = candidates.pop().map(|mock| (mock, 0));
     }
-
-    if let Some(active) = matched_mock {
-        active_mocks = vec![active.index];
-        current_mask = active.mask;
-    }
-
     debug!("about to upgrade websocket connection");
     ws.on_upgrade(move |socket| async move {
-        let res =
-            tokio::task::spawn(handle_socket(socket, mocks.0, active_mocks, current_mask)).await;
+        let res = tokio::task::spawn(handle_socket(socket, candidates, selected)).await;
         if let Err(res) = res {
             error!("Task panicked: {}", res);
         }
@@ -146,176 +137,111 @@ fn unconvert_message(msg: Message) -> AxumMessage {
             code: cf.code.into(),
             reason: cf.reason.as_str().into(),
         })),
-        Message::Frame(_) => unreachable!(),
+        Message::Frame(frame) => convert_frame(frame).unwrap_or_else(|| {
+            AxumMessage::Close(Some(AxumCloseFrame {
+                code: axum::extract::ws::close_code::ERROR,
+                reason: "Unsupported responder frame".into(),
+            }))
+        }),
+    }
+}
+
+// Axum can send only complete messages. Reject frames that would lose
+// fragmentation or extension information when converted.
+fn convert_frame(frame: Frame) -> Option<AxumMessage> {
+    let header = frame.header();
+    if !header.is_final || header.rsv1 || header.rsv2 || header.rsv3 || header.mask.is_some() {
+        return None;
+    }
+    let opcode = header.opcode;
+    let payload = frame.into_payload();
+    match opcode {
+        OpCode::Data(Data::Text) => Some(AxumMessage::Text(payload.try_into().ok()?)),
+        OpCode::Data(Data::Binary) => Some(AxumMessage::Binary(payload)),
+        OpCode::Control(_) if payload.len() > 125 => None,
+        OpCode::Control(Control::Ping) => Some(AxumMessage::Ping(payload)),
+        OpCode::Control(Control::Pong) => Some(AxumMessage::Pong(payload)),
+        OpCode::Control(Control::Close) if payload.is_empty() => Some(AxumMessage::Close(None)),
+        OpCode::Control(Control::Close) => {
+            let [hi, lo, reason @ ..] = &payload[..] else {
+                return None;
+            };
+            let code = u16::from_be_bytes([*hi, *lo]);
+            if !CloseCode::from(code).is_allowed() {
+                return None;
+            }
+            Some(AxumMessage::Close(Some(AxumCloseFrame {
+                code,
+                reason: std::str::from_utf8(reason).ok()?.into(),
+            })))
+        }
+        _ => None,
     }
 }
 
 async fn handle_socket(
     socket: WebSocket,
-    mocks: MockList,
-    active_mocks: Vec<usize>,
-    mut mask: u64,
+    mut candidates: Vec<Mock>,
+    mut selected: Option<(Mock, MatchMask)>,
 ) {
-    debug!("Active mock indexes are: {:?}", active_mocks);
+    let (sender, mut receiver) = socket.split();
+    let (tx, rx) = broadcast::channel(128);
+    let mut pending = Vec::new();
+    let mut state = MatchState::new();
+    let (active, mut mask) = loop {
+        if let Some(active) = selected {
+            break active;
+        }
+        if candidates.is_empty() {
+            drop(pending);
+            while let Some(Ok(_)) = receiver.next().await {}
+            return;
+        }
+        let Some(Ok(msg)) = receiver.next().await else {
+            return;
+        };
+        state.evict();
+        let msg = convert_message(msg);
+        // The identifying message may arrive after the broadcast history has
+        // rolled over. Only a possible one-to-one responder needs a full replay.
+        let _ = tx.send(msg.clone());
+        if candidates
+            .iter()
+            .any(|mock| matches!(mock.responder, Responder::Map(_)))
+        {
+            pending.push(msg.clone());
+        } else {
+            pending.clear();
+        }
+        state.push_message(msg);
+        selected = select_mock(&mut candidates, |mock| mock.check_message(&mut state));
+    };
+    drop(candidates);
+    let (input, stream) = active.responder.start(pending, tx, rx);
+    let sender_task = tokio::task::spawn(async move {
+        stream
+            .map(|x| Ok(unconvert_message(x)))
+            .forward(sender)
+            .await
+    });
 
     let mut no_mismatch = true;
-
-    // Clone the mocks present when the connection comes in
-    let mocks: Vec<Mock> = mocks.read().await.clone();
-    let mut active_mocks = active_mocks
-        .iter()
-        .filter_map(|m| mocks.get(*m))
-        .collect::<Vec<&Mock>>();
-
-    let (sender, mut receiver) = socket.split();
-    let (msg_tx, msg_rx) = broadcast::channel(128);
-
-    let mut receiver_holder = Some(msg_rx);
-    let mut sender_holder = Some(sender);
-
-    let mut sender_task = if active_mocks.len() == 1 {
-        let stream = active_mocks[0]
-            .responder
-            .handle(receiver_holder.take().unwrap());
-        let sender = sender_holder.take().unwrap();
-        let handle = tokio::task::spawn(async move {
-            stream
-                .map(|x| Ok(unconvert_message(x)))
-                .forward(sender)
-                .await
-        });
-        debug!("Spawned responder task");
-        Some(handle)
-    } else {
-        debug!("Ambiguous matching, responder launch pending");
-        None
-    };
-
-    let mut state = MatchState::new();
-
-    while let Some(msg) = receiver.next().await {
+    while let Some(Ok(msg)) = receiver.next().await {
         state.evict();
-        if let Ok(msg) = msg {
-            let msg = convert_message(msg);
-            if let Err(_) = msg_tx.send(msg.clone()) {
-                error!("Dropping messages");
-            }
-            state.push_message(msg);
-            if active_mocks.len() == 1 {
-                let (status, message_mask) = active_mocks[0].check_message(&mut state);
-                mask |= message_mask;
-                debug!("Active mock status: {:?}", status);
-
-                if status == MatchStatus::Mismatch {
-                    no_mismatch = false;
-                }
-            } else {
-                let mut matched_mock: Option<ActiveMockCandidate> = None;
-                let mut priorities = vec![];
-                let mut masks = vec![];
-                for (index, mock) in active_mocks.iter().enumerate() {
-                    let (mock_status, mask_hits) = mock.check_message(&mut state);
-                    if mock_status != MatchStatus::Mismatch {
-                        priorities.push(mock.priority);
-                    } else {
-                        // TODO this will break if the user actually uses priority 255..
-                        priorities.push(u8::MAX);
-                    }
-                    debug!("{}: {:?}", index, mock_status);
-                    masks.push(mask_hits);
-                    if matches!(mock_status, MatchStatus::Full | MatchStatus::Partial) {
-                        if let Some(best_match) = &mut matched_mock {
-                            if mock_status > best_match.mock_status
-                                || (mock_status == best_match.mock_status
-                                    && mock.priority < best_match.priority)
-                            {
-                                best_match.index = index;
-                                best_match.mock_status = mock_status;
-                                best_match.priority = mock.priority;
-                                best_match.mask = mask_hits;
-                            }
-                        } else {
-                            matched_mock = Some(ActiveMockCandidate {
-                                index,
-                                mock_status,
-                                priority: mock.priority,
-                                mask: mask_hits,
-                            });
-                        }
-                    }
-                }
-                debug!("Matched: {:?}", matched_mock);
-                match matched_mock {
-                    Some(active) => {
-                        let active_mock = active_mocks.remove(active.index);
-                        active_mocks = vec![active_mock];
-                        mask |= active.mask;
-                        let stream = active_mocks[0]
-                            .responder
-                            .handle(receiver_holder.take().unwrap());
-                        let sender = sender_holder.take().unwrap();
-                        let handle = tokio::task::spawn(async move {
-                            stream
-                                .map(|x| Ok(unconvert_message(x)))
-                                .forward(sender)
-                                .await
-                        });
-                        debug!("Spawned responder task");
-                        assert!(
-                            sender_task.is_none(),
-                            "sender task should not be overwritten"
-                        );
-                        sender_task = Some(handle);
-                    }
-                    None => {
-                        let top_priority = priorities
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|(_index, priority)| **priority)
-                            .map(|(index, _)| index);
-                        match top_priority {
-                            Some(active) => {
-                                let active_mock = active_mocks.remove(active);
-                                active_mocks = vec![active_mock];
-                                mask |= masks[active];
-
-                                let stream = active_mocks[0]
-                                    .responder
-                                    .handle(receiver_holder.take().unwrap());
-                                let sender = sender_holder.take().unwrap();
-                                let handle = tokio::task::spawn(async move {
-                                    stream
-                                        .map(|x| Ok(unconvert_message(x)))
-                                        .forward(sender)
-                                        .await
-                                });
-                                debug!("Spawned responder task");
-                                assert!(
-                                    sender_task.is_none(),
-                                    "sender task should not be overwritten"
-                                );
-                                sender_task = Some(handle);
-                            }
-                            None => {
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
+        let msg = convert_message(msg);
+        input.send(msg.clone()).await;
+        state.push_message(msg);
+        let (status, message_mask) = active.check_message(&mut state);
+        mask |= message_mask;
+        if status == MatchStatus::Mismatch {
+            no_mismatch = false;
         }
     }
-    debug!(
-        "Checking actual mask {:b} vs expected {:b}",
-        mask,
-        active_mocks[0].expected_mask()
-    );
-    if mask == active_mocks[0].expected_mask() && no_mismatch {
-        active_mocks[0].register_hit();
+
+    if mask == active.expected_mask() && no_mismatch {
+        active.register_hit();
     }
-    if let Some(sender_task) = sender_task {
-        sender_task.abort();
-    }
+    sender_task.abort();
 }
 
 impl MockServerBuilder {
@@ -446,6 +372,25 @@ impl Drop for MockServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A close frame must preserve the reason and status code.
+    #[test]
+    fn raw_close_frame() {
+        let close = CloseFrame {
+            code: CloseCode::Normal,
+            reason: "done".into(),
+        };
+        let response = unconvert_message(Message::Frame(Frame::close(Some(close.clone()))));
+        assert_eq!(convert_message(response), Message::Close(Some(close)));
+    }
+
+    /// Sending only a fragment as a whole message would corrupt the response.
+    #[test]
+    fn incomplete_frame_closes_connection() {
+        let frame = Frame::message(vec![1], OpCode::Data(Data::Binary), false);
+        let response = unconvert_message(Message::Frame(frame));
+        assert!(matches!(response, AxumMessage::Close(Some(_))));
+    }
 
     #[tokio::test]
     async fn supply_own_listener() {

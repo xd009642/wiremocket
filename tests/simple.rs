@@ -4,9 +4,11 @@ use serde_json::json;
 use tokio_tungstenite::connect_async;
 use tracing_test::traced_test;
 use tungstenite::client::IntoClientRequest;
+use tungstenite::protocol::frame::Frame;
 use tungstenite::Message;
 use wiremocket::prelude::*;
 
+/// An unmatched connection can finish without panicking in the server task.
 #[tokio::test]
 #[traced_test]
 async fn can_connect() {
@@ -14,7 +16,13 @@ async fn can_connect() {
 
     println!("connecting to: {}", server.uri());
 
-    let (stream, _response) = connect_async(server.uri()).await.unwrap();
+    let (stream, _response) = connect_async(server.uri())
+        .await
+        .expect("connect without mocks");
+    drop(stream);
+
+    server.verify().await;
+    assert!(!logs_contain("Task panicked"));
 }
 
 #[tokio::test]
@@ -114,6 +122,26 @@ async fn match_path() {
     std::mem::drop(stream);
 
     server.verify().await;
+}
+
+/// The leading slash is optional for both root and nested paths.
+#[tokio::test]
+async fn match_path_with_leading_slash() {
+    for url_path in ["/", "/api/stream"] {
+        let server = MockServer::start().await;
+        server
+            .register(
+                Mock::given(path(url_path))
+                    .add_matcher(path(&url_path[1..]))
+                    .expect(1),
+            )
+            .await;
+        let (stream, _) = connect_async(format!("{}{url_path}", server.uri()))
+            .await
+            .expect("connect to requested path");
+        drop(stream);
+        server.verify().await;
+    }
 }
 
 #[tokio::test]
@@ -331,6 +359,44 @@ async fn echo_response_test() {
     assert!(server.mocks_pass().await);
 }
 
+/// A client can send a burst before reading and still receive every echo in order.
+#[tokio::test]
+async fn echo_burst() {
+    let by_path = Mock::given(path("echo")).set_responder(echo_response());
+    let by_message = Mock::given(|msg: &Message| {
+        matches!(msg, Message::Text(text) if text.as_str() == "512").then_some(true)
+    })
+    .response_map(|msg| msg);
+    for responder in [by_path, by_message] {
+        let server = MockServer::start().await;
+        server
+            .register(Mock::given(CloseFrameReceivedMatcher).expect(0))
+            .await;
+        server.register(responder.expect(1)).await;
+        let (mut stream, _) = connect_async(format!("{}/echo", server.uri()))
+            .await
+            .expect("connect to echo responder");
+        let messages = (0..1024).map(|i| Message::text(i.to_string()));
+        for message in messages.clone() {
+            stream.send(message).await.expect("send burst");
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for expected in messages {
+                let echo = stream
+                    .next()
+                    .await
+                    .expect("stream ended")
+                    .expect("read echo");
+                assert_eq!(echo, expected);
+            }
+        })
+        .await
+        .expect("missing echoes");
+        drop(stream);
+        server.verify().await;
+    }
+}
+
 #[tokio::test]
 #[traced_test]
 async fn map_response_test() {
@@ -365,6 +431,34 @@ async fn map_response_test() {
     std::mem::drop(stream);
 
     assert!(server.mocks_pass().await);
+}
+
+/// A raw ping from a response map reaches the client with its payload intact.
+#[tokio::test]
+async fn raw_frame_response() {
+    let server = MockServer::start().await;
+    server
+        .register(
+            Mock::given(path("frames"))
+                .response_map(|_| Message::Frame(Frame::ping(vec![42])))
+                .expect(1),
+        )
+        .await;
+    let (mut stream, _) = connect_async(format!("{}/frames", server.uri()))
+        .await
+        .expect("connect to frame responder");
+    stream
+        .send(Message::text("ping"))
+        .await
+        .expect("request a frame");
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("frame response timed out")
+        .expect("stream ended")
+        .expect("read frame");
+    assert_eq!(reply, Message::Ping(vec![42].into()));
+    drop(stream);
+    server.verify().await;
 }
 
 #[tokio::test]
